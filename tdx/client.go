@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,23 +12,29 @@ import (
 	"time"
 )
 
-const responseHeaderLen = 16
+const (
+	responseHeaderLen    = 16
+	standardLoginTimeout = 5 * time.Second
+)
 
-var macHosts = []struct {
+type onlineHost struct {
 	Name string
 	Addr string
 	Port string
-}{
+}
+
+type onlineCandidate struct {
+	addr string
+	dur  time.Duration
+}
+
+var macHosts = []onlineHost{
 	{"行情主站1", "121.36.248.138", "7709"},
 	{"行情主站2", "123.60.47.136", "7709"},
 	{"行情主站3", "121.37.207.165", "7709"},
 }
 
-var standardHosts = []struct {
-	Name string
-	Addr string
-	Port string
-}{
+var standardHosts = []onlineHost{
 	{"通达信深圳双线主站1", "110.41.147.114", "7709"},
 	{"通达信深圳双线主站2", "110.41.2.72", "7709"},
 	{"通达信深圳双线主站3", "110.41.4.4", "7709"},
@@ -50,23 +57,35 @@ func (c *OnlineClient) Connect() error {
 }
 
 func (c *OnlineClient) ConnectStandard() error {
-	return c.connectToHosts(standardHosts)
+	if c.conn != nil {
+		return nil
+	}
+	candidates, err := probeOnlineHosts(standardHosts)
+	if err != nil {
+		return err
+	}
+	return c.connectAndLoginStandard(candidates)
 }
 
-func (c *OnlineClient) connectToHosts(hosts []struct {
-	Name string
-	Addr string
-	Port string
-}) error {
+func (c *OnlineClient) connectToHosts(hosts []onlineHost) error {
 	if c.conn != nil {
 		return nil
 	}
 
-	type candidate struct {
-		addr string
-		dur  time.Duration
+	candidates, err := probeOnlineHosts(hosts)
+	if err != nil {
+		return err
 	}
-	var candidates []candidate
+	conn, err := net.DialTimeout("tcp", candidates[0].addr, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("failed to connect TDX server %s: %w", candidates[0].addr, err)
+	}
+	c.conn = conn
+	return nil
+}
+
+func probeOnlineHosts(hosts []onlineHost) ([]onlineCandidate, error) {
+	var candidates []onlineCandidate
 	for _, h := range hosts {
 		addr := net.JoinHostPort(h.Addr, h.Port)
 		start := time.Now()
@@ -75,19 +94,38 @@ func (c *OnlineClient) connectToHosts(hosts []struct {
 			continue
 		}
 		_ = conn.Close()
-		candidates = append(candidates, candidate{addr: addr, dur: time.Since(start)})
+		candidates = append(candidates, onlineCandidate{addr: addr, dur: time.Since(start)})
 	}
 	if len(candidates) == 0 {
-		return fmt.Errorf("no available TDX online server")
+		return nil, fmt.Errorf("no available TDX online server")
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].dur < candidates[j].dur })
+	return candidates, nil
+}
 
-	conn, err := net.DialTimeout("tcp", candidates[0].addr, 5*time.Second)
-	if err != nil {
-		return fmt.Errorf("failed to connect TDX server %s: %w", candidates[0].addr, err)
+func (c *OnlineClient) connectAndLoginStandard(candidates []onlineCandidate) error {
+	if c.conn != nil {
+		return nil
 	}
-	c.conn = conn
-	return nil
+
+	var errs []error
+	for _, candidate := range candidates {
+		conn, err := net.DialTimeout("tcp", candidate.addr, 5*time.Second)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to connect TDX server %s: %w", candidate.addr, err))
+			continue
+		}
+		c.conn = conn
+		_ = c.conn.SetDeadline(time.Now().Add(standardLoginTimeout))
+		err = c.LoginStandard()
+		_ = c.conn.SetDeadline(time.Time{})
+		if err == nil {
+			return nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", candidate.addr, err))
+		_ = c.Close()
+	}
+	return fmt.Errorf("failed to login any TDX standard server: %w", errors.Join(errs...))
 }
 
 func (c *OnlineClient) Close() error {

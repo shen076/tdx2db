@@ -21,9 +21,6 @@ func FetchOnlineSymbolNames(ctx context.Context) ([]model.SymbolName, error) {
 		return nil, err
 	}
 	defer client.Close()
-	if err := client.LoginStandard(); err != nil {
-		return nil, err
-	}
 
 	markets := []uint16{0, 1, 2} // SZ, SH, BJ
 	var all []stockListItem
